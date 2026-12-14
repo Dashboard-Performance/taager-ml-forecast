@@ -34,6 +34,7 @@ def main():
     else:
         if not a.worker or not a.key: sys.exit("--worker and --key are required (or use --demo)")
         W = data.Worker(a.worker, a.key)
+        data.use_sheet_proxy(W)   # v2.5 - the dashboard sheet is Restricted: its tabs are read through the Worker
         today = pd.Timestamp(dt.date.today())
         # ONE source for the recent days: Main (the Matches query) - the same columns as the history tab. Worker first, so a wrong key / URL shows up in seconds.
         newer = data.main_long(W.source(data.GID_MAIN))

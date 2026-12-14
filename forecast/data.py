@@ -77,6 +77,9 @@ class Worker:
     def _h(self): return {"X-Service-Key": self.key}
     def source(self, gid):
         return _http("%s/?action=mlSource&gid=%s" % (self.base, gid), self._h())
+    def sheet(self, gid, tq):
+        """v2.5 - a tab of the dashboard sheet, read through the Worker (the sheet is Restricted: no public gviz any more). Same gviz JSON text."""
+        return _http("%s/?action=mlSheet&gid=%s&tq=%s" % (self.base, gid, urllib.parse.quote(tq)), self._h())
     def put(self, kind, payload, month=None):
         q = "action=mlPut&kind=%s" % kind + ("&month=%s" % month if month else "")
         req = urllib.request.Request("%s/?%s" % (self.base, q), data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
@@ -105,9 +108,23 @@ def parse_table(text):
     return pd.read_csv(io.StringIO(text))
 
 
+# v2.5 - the dashboard sheet (SHEET_ID) became Restricted on 14 Dec 2026: a public gviz read answers HTTP 401.
+# run.py calls use_sheet_proxy(worker) so every read of THAT sheet goes through the Worker (action mlSheet, service key).
+# Other spreadsheets (the 2025 history) are still read straight from Google.
+_SHEET_VIA = None
+
+
+def use_sheet_proxy(worker):
+    global _SHEET_VIA
+    _SHEET_VIA = worker
+
+
 def _gviz(gid, tq, sheet_id=SHEET_ID):
-    url = "https://docs.google.com/spreadsheets/d/%s/gviz/tq?gid=%s&tq=%s&tqx=out:json" % (sheet_id, gid, urllib.parse.quote(tq))
-    raw = _http(url)
+    if sheet_id == SHEET_ID and _SHEET_VIA is not None:
+        raw = _SHEET_VIA.sheet(gid, tq)
+    else:
+        url = "https://docs.google.com/spreadsheets/d/%s/gviz/tq?gid=%s&tq=%s&tqx=out:json" % (sheet_id, gid, urllib.parse.quote(tq))
+        raw = _http(url)
     return json.loads(raw[raw.find("(") + 1:raw.rfind(")")])
 
 
