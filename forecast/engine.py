@@ -15,6 +15,14 @@ SEGS = ["A", "B", "C"]
 # v2.3 - the published forecast is FINAL for every segment: Forecast Model recipe + GBM ensemble + NHITS in equal parts (no champion switching:
 # picking a different winner every month from the months before scored 52-53%, the fixed merge 55.9% on Jul-Oct 2026).
 FINAL = "merge3"
+# v2.4 — the Final has been forecasting BELOW what really sold (Nov 2026 locked −5.8%, the backtest months −10…−48%). The correction learns
+# that gap from the Final's own last 3 FINISHED months per segment (total actual ÷ total forecast, the same way gbm_l1_cal / ens_cal do),
+# half of it (shrink) and never more than +35% / −15%. It is only published for a segment when, on the finished months, it brings the total
+# closer to what sold WITHOUT costing accuracy (1 − WAPE) — otherwise that segment keeps the plain Final.
+FINAL_CAL = FINAL + "_cal"
+CAL_SHRINK = {FINAL: 0.5}
+CAL_CLAMP = {FINAL: (0.85, 1.35)}
+CAL_MAX_ACC_LOSS = 0.5        # points of accuracy the correction may cost (it must also move the bias toward 0)
 DEEP_BACKTEST_MONTHS = 4      # NHITS is trained for the live forecast and for the month-end forecasts of the last 4 finished months (scoring)
 
 
@@ -182,6 +190,14 @@ class Engine:
         f = gp[base].sum()
         return float(gp["y"].sum() / f) if f > 0 else 1.0
 
+    @staticmethod
+    def shape_factor(base, fac):
+        """v2.4 — the Final's correction is shrunk and clamped (the GBM ones keep their full factor, as before)."""
+        k = CAL_SHRINK.get(base)
+        if k is None: return fac
+        lo, hi = CAL_CLAMP.get(base, (0.0, np.inf))
+        return float(min(hi, max(lo, 1.0 + k * (fac - 1.0))))
+
     def add_calibration(self, bt):
         if bt is None or not len(bt): return bt
         for base in CAL_BASES:
@@ -190,10 +206,24 @@ class Engine:
             for (b, s), g in bt.groupby(["bucket", "seg"]):
                 lag = self.cal_lag(b)
                 for m in g["month"].unique():
-                    fac = self.cal_factor(g, base, m, lag)
+                    fac = self.shape_factor(base, self.cal_factor(g, base, m, lag))
                     idx = g.index[g["month"] == m]
                     bt.loc[idx, base + "_cal"] = bt.loc[idx, base].to_numpy() * fac
         return bt
+
+    @staticmethod
+    def use_final_cal(bt, bucket, seg, last_k=3):
+        """v2.4 — publish the corrected Final for this segment only if, over the last K finished months, it is closer to the real total
+        (|bias| smaller) and does not lose more than CAL_MAX_ACC_LOSS points of accuracy. Months where no correction existed yet are skipped."""
+        if bt is None or not len(bt) or FINAL_CAL not in bt: return False
+        g = bt[(bt["bucket"] == str(bucket)) & (bt["seg"] == seg)]
+        g = g[g.groupby("month")[FINAL_CAL].transform("sum") != g.groupby("month")[FINAL].transform("sum")]   # a correction was in place
+        months = sorted(g["month"].unique())[-last_k:]
+        if len(months) < 2: return False
+        g = g[g["month"].isin(months)]
+        a0, a1 = accuracy(g["y"], g[FINAL]), accuracy(g["y"], g[FINAL_CAL])
+        b0, b1 = bias(g["y"], g[FINAL]), bias(g["y"], g[FINAL_CAL])
+        return bool(np.isfinite(a1) and abs(b1) < abs(b0) and a1 >= a0 - CAL_MAX_ACC_LOSS)
 
     @staticmethod
     def bucket_exact(info):
@@ -208,7 +238,7 @@ class Engine:
             segs = {}
             for sname, gg in [("ALL", g)] + [(s, g[g["seg"] == s]) for s in SEGS]:
                 segs[sname] = {"n": int(len(gg)), **{k: round(accuracy(gg["y"], gg[k]), 1) for k in CANDIDATES if k in gg}}
-                segs[sname]["bias"] = {k: round(bias(gg["y"], gg[k]), 1) for k in ("naive", "gbm_l1", "ens") if k in gg}
+                segs[sname]["bias"] = {k: round(bias(gg["y"], gg[k]), 1) for k in ("naive", "gbm_l1", "ens", "dash", "merge3", "merge3_cal") if k in gg}
             out[b] = segs
         return out
 
@@ -280,10 +310,13 @@ class Engine:
                     fac = np.ones(len(df))
                     for s_ in SEGS:
                         gs = gb[gb["seg"] == s_]
-                        if len(gs): fac[seg == s_] = self.cal_factor(gs, base, str(info["M"]), self.cal_lag(b))
+                        if len(gs): fac[seg == s_] = self.shape_factor(base, self.cal_factor(gs, base, str(info["M"]), self.cal_lag(b)))
                     preds[base + "_cal"] = preds[base] * fac
             preds = self.stock_cap(preds, info)
         champ = {s: FINAL for s in SEGS} if FINAL in preds else self.champions(bt, b)
+        if FINAL in preds and FINAL_CAL in preds:      # v2.4 — the corrected Final where it measurably helps (see use_final_cal)
+            for s_ in SEGS:
+                if self.use_final_cal(bt, b, s_): champ[s_] = FINAL_CAL
         zq = self.bands(bt, b, champ)
         f = np.zeros(len(df)); lo = np.zeros(len(df)); hi = np.zeros(len(df))
         for s in SEGS:

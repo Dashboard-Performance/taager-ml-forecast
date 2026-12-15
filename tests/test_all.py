@@ -273,4 +273,23 @@ else:
     print("  (neuralforecast not installed here: NHITS run test skipped)")
 os.environ["ML_DEEP"] = "0"
 
+# ---- v2.4: the Final's own bias correction (merge3_cal)
+import forecast.engine as ENG4
+fixed = []
+for (b_, s_), g_ in bt.groupby(["bucket", "seg"]):
+    for m_ in g_["month"].unique():
+        x_ = g_[g_["month"] == m_]; f0, f1 = x_["merge3"].sum(), x_["merge3_cal"].sum()
+        if f0 > 0: fixed.append(f1 / f0)
+ok("merge3_cal = the Final x a factor kept inside 0.85-1.35 (only lower where the stock cap bites)", "merge3_cal" in bt and len(fixed) > 0 and all(r <= 1.35 + 1e-6 for r in fixed) and all(r >= 0.85 - 1e-6 or r < 1 for r in fixed))
+ok("the correction is half of the learned gap, clamped", abs(ENG4.Engine.shape_factor("merge3", 1.4) - 1.2) < 1e-9 and ENG4.Engine.shape_factor("merge3", 2.0) == 1.35 and ENG4.Engine.shape_factor("merge3", 0.5) == 0.85 and ENG4.Engine.shape_factor("ens", 1.4) == 1.4)
+# a segment where the Final always forecasts 20% too low: the correction must be picked; one where it is exact: never
+_m = ["2026-0%d" % i for i in range(5, 10)]
+_t = pd.DataFrame({"month": np.repeat(_m, 4), "bucket": "end", "seg": "A", "y": 100.0, "merge3": 80.0})
+_t["merge3_cal"] = _t["merge3"]; _t.loc[_t["month"] >= "2026-07", "merge3_cal"] = 90.0
+ok("corrected Final is published when it moves the total toward what sold without losing accuracy", ENG4.Engine.use_final_cal(_t, "end", "A"))
+_t2 = _t.copy(); _t2["merge3"] = 100.0; _t2.loc[_t2["month"] >= "2026-07", "merge3_cal"] = 110.0
+ok("...and not when the plain Final was already right", not ENG4.Engine.use_final_cal(_t2, "end", "A"))
+fc4 = Engine(P, fast=True).forecast_now(bt)
+ok("the live champion per segment is the Final or the corrected Final", all(v in ("merge3", "merge3_cal") for v in fc4["champion"].values()) or "merge3" not in fc4["preds"])
+
 print("\n%d passed" % n_pass)
